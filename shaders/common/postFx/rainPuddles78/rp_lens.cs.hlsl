@@ -173,6 +173,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float lod = clamp(log2(max(56.0 / bestRadPx, 1.0)) + 1.5, 0.0, 3.0);
         float4 sh = rpLensShape(bestQ, bestTile, lod, atlasOK);
         float cover = saturate(sh.w * bestA * rpLensA.x);
+        // 1.6.3: a drop on the lens sits far closer than the camera focuses, so it is out of focus: its edge fades out
+        // over the outer third instead of ending in a hard outline (the big ones read as solid grey balls in the scene)
+        cover *= 1.0 - smoothstep(0.62, 1.0, sqrt(dot(bestQ, bestQ)));
         if (cover > 0.001)
         {
             float2 radial = bestRadial;
@@ -183,20 +186,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             // A drop on the lens is a small ball lens: it shows a displaced, inverted, defocused view of the scene.
             float2 o = -nScr * bestRadPx * 2.0 * rpLensA.w;
             o = clamp(o, float2(-96.0, -96.0), float2(96.0, 96.0));
-            int b = clamp(int(bestRadPx * 0.22), 1, 10);
-            int2 q0 = p + int2(round(o));
-            float3 refr = rpLensLoad(q0) * 0.28
-                        + (rpLensLoad(q0 + int2(b, 0)) + rpLensLoad(q0 - int2(b, 0))
-                         + rpLensLoad(q0 + int2(0, b)) + rpLensLoad(q0 - int2(0, b))) * 0.18;
+            // 1.6.3: that view is blurred like the rest of the drop: nine taps on a disc a third of the drop wide (was a
+            // cross of five a fifth of it wide: a sharp inverted picture inside every big drop)
+            const float bR = clamp(bestRadPx * 0.34, 1.0, 26.0);
+            const int2 q0 = p + int2(round(o));
+            float3 refr = rpLensLoad(q0) * 0.2;
+            [unroll]
+            for (int t = 0; t < 8; t++)
+            {
+                const float ang = 0.7853982 * float(t) + 0.3927;
+                const float rt = bR * ((t & 1) ? 1.0 : 0.6);
+                refr += rpLensLoad(q0 + int2(round(float2(cos(ang), sin(ang)) * rt))) * 0.1;
+            }
 
             float thick = saturate(sh.z);
             float rim = 1.0 - smoothstep(0.0, 0.5, thick);
             float2 upT = float2(dot(float2(0.0, -1.0), tangential), dot(float2(0.0, -1.0), radial));
             float hl = pow(saturate(dot(nn, upT) * 1.2), 6.0) * thick;
 
-            float3 dcol = refr * (1.0 - 0.50 * rim);
-            dcol += hl * (0.08 + 0.6 * rpLuma(refr));
-            col = lerp(col, dcol, cover);
+            // (1.6.3: a softer dark rim, 0.30 was 0.50, and the scene behind shows through a little: water, not a ball)
+            float3 dcol = refr * (1.0 - 0.30 * rim);
+            dcol += hl * (0.06 + 0.45 * rpLuma(refr));
+            col = lerp(col, dcol, cover * 0.88);
         }
     }
 

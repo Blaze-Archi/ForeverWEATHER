@@ -243,7 +243,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             float inner = rpBoxInner(P, vA[i], vB[i], vC[i], vD[i], lpi);
             float lowZ = vA[i].z - (abs(vB[i].z) * vA[i].w + abs(vC[i].z) * vB[i].w + abs(vD[i].z) * vC[i].w);
             float outward = dot(N, P - vA[i].xyz);
-            if (inner > -0.14 && inner < rpDropB.x && (P.z - max(vG[i].w, lowZ)) > 0.20 && packedPrepass.z < 0.65 && outward > 0.0)
+            // 1.6.3: the prepass holds the BASE layer's roughness, and a clear-coated paint (most of BeamNG's factory
+            // paints: base roughness 1 under a glossy clear coat) reads as rough as rubber. Before 1.6.3 every surface
+            // rougher than 0.65 was left out, so on those paints the whole body - hood, roof, doors - got no beads at all
+            // (tested in game: an ETK 800 in a factory-style paint, only its glass frames and grille qualified). Rough
+            // surfaces now count as bodywork from 0.45 m above the ground: the tyres and the rough trim of the underbody
+            // stay dry, every painted panel above them gets beads whatever its clear coat.
+            const float hAbove = P.z - max(vG[i].w, lowZ);
+            if (inner > -0.14 && inner < rpDropB.x && hAbove > 0.20 && (packedPrepass.z < 0.65 || hAbove > 0.45) && outward > 0.0)
             {
                 found = true;
                 lp = lpi;

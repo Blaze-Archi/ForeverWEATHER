@@ -26,7 +26,7 @@ local TAG = 'rainPuddles'
 -- shader file changed (measured: edited shaders kept running in their old form across restarts until that cache was
 -- cleared). A new path makes every player's game compile the 1.0 shaders instead of reusing cached 0.9 ones.
 -- Rename the folder again whenever the shaders change in a release.
-local shaderDir = 'shaders/common/postFx/rainPuddles73/'
+local shaderDir = 'shaders/common/postFx/rainPuddles78/'
 local maskDir = '/art/rainPuddles/'
 local wiperMaskPath = maskDir .. 'wiper_sweep.data.png'
 local settingsFile = '/settings/rainPuddles.json'
@@ -58,7 +58,7 @@ local dropAtlasPath = maskDir .. 'droplet_atlas2.data.png'
 
 
 local defaults = {
-  settingsVersion = 30,
+  settingsVersion = 31,
   enabled = true,
   wetGround = true,          -- 0.7: global wet ground on/off, independent of the puddles
   puddles = true,
@@ -147,9 +147,11 @@ local defaults = {
   dropletMaxDistance = 40,
   dropletFresnel = 0.00,     -- 1.1: Fresnel of the beads: clear where they face you, a mirror toward the rim. 1.2: was 1.0,
                              -- which turned every bead's rim into a full mirror (beads looked like bubbles)
-  dropletLightCatch = 0.5,   -- 1.2.1: a bead's rim mirrors more where it mirrors something 4-8x brighter than the paint
+  dropletLightCatch = 0.1,   -- 1.2.1: a bead's rim mirrors more where it mirrors something 4-8x brighter than the paint
                              -- (sky over dark paint, lit streets and lamps at night): up to 1.5x the water's own Fresnel
-                             -- there; mid and light paint by day keep the plain 'Fresnel'. 0 = plain Fresnel everywhere
+                             -- there; mid and light paint by day keep the plain 'Fresnel'. 0 = plain Fresnel everywhere.
+                             -- 1.6.3: was 0.5, which under a bright sky turned every bead on dark paint into a flat white
+                             -- speck; at 0.1 they are dark little lenses with a crisp highlight (the user's reference)
 
   -- Cockpit windshield / wipers
   windshieldDensity = 0.70,
@@ -347,7 +349,7 @@ local accelState = {}   -- [vehicle id] = last velocity + low-passed acceleratio
 local JUMP = { vids = {}, tyreHold = {}, hold = 0.6 }
 local frameDtSim = 0
 local frameId, camFrame = 0, -1
-local VERSION = '1.6.1'
+local VERSION = '1.6.3'
 local MAX_VEH_PUDDLES = 12   -- vehicles kept off the puddle / wet-ground pass (must match rp_puddles.h.hlsl)
 local MAX_VEH_DROPS = 6      -- vehicles with body droplets (must match rp_droplets.h.hlsl)
 local PROFILE_N = 16         -- roof-line samples per vehicle (must match rp_droplets.cs.hlsl)
@@ -664,6 +666,12 @@ local function loadSettings()
       -- the player picked stays.
       local rm = tonumber(data.reflectionMode)
       if rm == nil or rm == 0 then S.reflectionMode = defaults.reflectionMode end
+    end
+    if (tonumber(data.settingsVersion) or 0) < 31 then
+      -- 1.6.3: the beads' light catch 0.5 -> 0.1 (at 0.5 the beads on a dark car under a bright sky were flat white specks,
+      -- at 0.1 dark lenses with a crisp highlight). An untouched old default moves; a value the player picked stays.
+      local lc = tonumber(data.dropletLightCatch)
+      if lc == nil or math.abs(lc - 0.5) < 1e-6 then S.dropletLightCatch = defaults.dropletLightCatch end
     end
     S.settingsVersion = defaults.settingsVersion
 
@@ -2324,6 +2332,10 @@ local function collectTyres(dt)
     -- across the jump)
     if (JUMP.tyreHold[t.vid] or -1e9) > T then f.on, f.s = 0, 0 end
     f.s = f.s + (t.s - f.s) * (1 - math.exp(-dt / 0.15))
+    -- 1.6.3: never above what this tyre can do now (as the raw reading is filtered in addTyresOf). Seen in game: a parked
+    -- car's front tyres carried 7e8 m/s here, the mist pass took it as 80 m/s of wheelspin, and a cloud of spray built up
+    -- around two cars that stood still.
+    if f.s ~= f.s or f.s < 0 or f.s > math.min(t.g + 60, 150) then f.s = t.s end
     t.s = f.s
     local far = 1
     if t.vid ~= (playerBox and playerBox.id) then
@@ -3261,7 +3273,14 @@ local WAVE = { fxA = 'RainPuddles_WaveA', fxB = 'RainPuddles_WaveB', fxC = 'Rain
                -- 1.6 (the user's request: calmer, more readable puddles): the rings the RAIN makes are half as strong, in
                -- the simulation (the drops' impact depth) and in the drawn rings further away. The tyres' wakes, bow
                -- waves and spin rings keep their full strength, so a car rolling through still stands out clearly.
-               rainK = 0.5 }
+               rainK = 0.5,
+               -- 1.6.3: true while the simulation is paused (no simulation time passes). The ripples, the mist and the
+               -- glass water then do not run at all: their passes are skipped and their grids stay where they were, so
+               -- they hold still and go on exactly where they stopped. Up to 1.6.1 their passes kept running with a time
+               -- step of 0: a Verlet step is then h + (h - h_prev) with no damping, three times a frame, so every ripple
+               -- went on at its last speed until the water was all veins; the mist had no drag or evaporation and its
+               -- rounding noise piled up.
+               hold = false }
 
 function WAVE.wanted()
   return (S.enabled and S.puddles and S.rippleSim ~= false and WAVE.bound and rainSt.live()) and true or false
@@ -3271,6 +3290,11 @@ end
 function WAVE.update(dt)
   if not WAVE.wanted() then
     WAVE.ocx, WAVE.ocy, WAVE.sx, WAVE.sy = nil, nil, 0, 0
+    return
+  end
+  if WAVE.hold and WAVE.ocx ~= nil then
+    -- 1.6.3 paused: the passes are skipped; the water stays in the grid it was written in (the puddle pass reads it there)
+    WAVE.lox, WAVE.loy, WAVE.sx, WAVE.sy, WAVE.fdt, WAVE.dt = WAVE.ocx, WAVE.ocy, 0, 0, 0, 0
     return
   end
   if WAVE.ocx == nil then WAVE.fresh = 3 elseif WAVE.fresh > 0 then WAVE.fresh = WAVE.fresh - 1 end
@@ -3372,6 +3396,11 @@ function WAVE.mistUpdate(dt)
   -- (1.6: a reset or teleport of the player's car sets fresh = 3 at once, JUMP.handle: the air starts again from calm, the
   -- same clean start as a new level. Up to 1.5.2 the air kept the wake of a car that was no longer there, the warm-started
   -- pressure kept pushing it, and the first frames' speed readings drove it into the range limit.)
+  if WAVE.hold and m.ocx ~= nil then
+    -- 1.6.3 paused: the passes are skipped; the mist stays in its grid (the spray pass draws it there), the road plane too
+    m.lox, m.loy, m.sx, m.sy, m.fdt = m.ocx, m.ocy, 0, 0, 0
+    return
+  end
   if m.ocx == nil then
     m.fresh = 3
   elseif m.fresh > 0 then
@@ -4155,10 +4184,11 @@ local function applyEnabled()
   local wantS = on and S.splashes
   local wantL = on and S.lens and (not cam.cockpit or S.lensInCockpit)
   local wantRain = on and S.rainStreaks and S.rain > 0.01                -- 1.0 own falling rain
-  local wantWave = on and S.puddles and S.rippleSim ~= false              -- 1.5 simulated ripples
-  local wantMist = on and S.splashes and S.mistSim ~= false               -- 1.5 simulated mist
-  local wantGlass = wantW and S.glassSim ~= false                         -- 1.5 glass water
-  local wantGlassR = wantR and S.glassSim ~= false                        -- ... on the rear glass
+  -- (1.6.3: none of the simulations runs while the game is paused, WAVE.hold)
+  local wantWave = on and S.puddles and S.rippleSim ~= false and not WAVE.hold              -- 1.5 simulated ripples
+  local wantMist = on and S.splashes and S.mistSim ~= false and not WAVE.hold               -- 1.5 simulated mist
+  local wantGlass = wantW and S.glassSim ~= false and not WAVE.hold                         -- 1.5 glass water
+  local wantGlassR = wantR and S.glassSim ~= false and not WAVE.hold                        -- ... on the rear glass
   local wantFog = on and FOG.blurOn                                       -- 1.6 glass fog blur (only while fogged)
   local key = tostring(wantP) .. tostring(wantD) .. tostring(wantW) .. tostring(wantS) .. tostring(wantL) .. tostring(wantR)
     .. tostring(wantRain) .. tostring(wantSL) .. tostring(wantSR) .. tostring(wantWave) .. tostring(wantMist)
@@ -4775,8 +4805,10 @@ local function onExtensionLoaded()
   rebuild()
   pushSettings()
   log('I', TAG, 'v' .. VERSION .. ' loaded: rain=' .. tostring(S.rain) .. ', windshield=' .. tostring(S.windshield))
-  log('W', TAG, 'v' .. VERSION .. ' is a PRE-RELEASE: it has not been tested in game. Please report bugs in the issue tab: '
-    .. 'https://github.com/Blaze-Archi/ForeverWEATHER/issues')
+  if M.PRERELEASE then
+    log('W', TAG, 'v' .. VERSION .. ' is a PRE-RELEASE: it has not been tested in game. Please report bugs in the issue tab: '
+      .. 'https://github.com/Blaze-Archi/ForeverWEATHER/issues')
+  end
 end
 
 local function onExtensionUnloaded()
@@ -4830,6 +4862,12 @@ end
 local function onPreRender(dtReal, dtSim)
   frameId = frameId + 1
   frameDtSim = tonumber(dtSim) or tonumber(dtReal) or 0
+  -- 1.6.3: paused (no simulation time this frame): the GPU simulations hold (see WAVE.hold)
+  local hold = not (frameDtSim > 0)
+  if hold ~= WAVE.hold then
+    WAVE.hold = hold
+    applyEnabled()
+  end
   updateCamera()
   camFrame = frameId
   WAVE.update(frameDtSim)                                          -- 1.5 simulated ripples: where the grid lies
@@ -5048,8 +5086,8 @@ M.getDiagnostics = function()
     wheels = #wheels,
     time = T,
     version = VERSION,
-    -- 1.6: builds are published as GitHub pre-releases: untested in game, bugs go to the repository's issue tab
-    prerelease = true,
+    -- 1.6: pre-release builds (untested in game) say so here and in the panel; 1.6.3 is a tested release (M.PRERELEASE)
+    prerelease = M.PRERELEASE and true or false,
     issues = 'https://github.com/Blaze-Archi/ForeverWEATHER/issues',
     wet = wetCall('getStatus'),
     hydro = (extensions.rainPuddlesHydro and extensions.rainPuddlesHydro.getStatus) and extensions.rainPuddlesHydro.getStatus() or nil,
@@ -5584,6 +5622,9 @@ M.hydroCovered = function(x, y, z, vid)
   return c
 end
 end -- do (hydroplaning helpers)
+
+-- 1.6.3: true for an untested pre-release build (the load warning, getDiagnostics().prerelease and the panel's notice)
+M.PRERELEASE = false
 
 M.onExtensionLoaded = onExtensionLoaded
 M.onExtensionUnloaded = onExtensionUnloaded
